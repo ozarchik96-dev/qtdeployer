@@ -2,8 +2,9 @@
 
 from functools import cache
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QComboBox
 
 WINDOW = '#111419'
 PANEL = '#1B2028'
@@ -22,10 +23,15 @@ ERROR = '#F06B62'
 PADDING = 12
 GAP = 8
 HANDLE_WIDTH = 8
+COMBO_ARROW_WIDTH = 23
 
 
 def apply_theme(app):
     app.setStyle('Fusion')
+    font = app.font()
+    if 0 < font.pointSizeF() < 10.5:
+        font.setPointSizeF(10.5)
+        app.setFont(font)
     palette = QPalette()
     roles = QPalette.ColorRole
     for role, color in (
@@ -52,13 +58,14 @@ def apply_theme(app):
             min-height: 24px; padding: 3px 8px;
         }}
         QPushButton[compact="true"] {{ min-width: 20px; padding: 3px 5px; }}
-        QComboBox {{ padding-right: 21px; }}
-        QComboBox::drop-down {{ subcontrol-origin: border; width: 21px; border: 0; }}
+        QComboBox {{ padding-right: {COMBO_ARROW_WIDTH}px; }}
+        QComboBox::drop-down {{ subcontrol-origin: border; width: {COMBO_ARROW_WIDTH}px; border: 0; }}
+        QComboBox::down-arrow {{ image: none; }}
         QComboBox QLineEdit {{ background: transparent; border: 0; padding: 0; min-height: 0; }}
         QLineEdit[readOnly="true"] {{ background: {PANEL}; color: {MUTED}; }}
         QAbstractItemView, QPlainTextEdit {{
             background: {WELL}; border: 1px solid {BORDER}; border-radius: 6px;
-            selection-background-color: {BLUE}; selection-color: white; outline: 0;
+            selection-background-color: {BLUE}; selection-color: white;
         }}
         QListWidget::item {{ min-height: 20px; padding: 1px 5px; }}
         QListWidget::item:hover:!selected:enabled {{ background: {CONTROL}; }}
@@ -68,7 +75,9 @@ def apply_theme(app):
         QPushButton:focus, QLineEdit:focus, QComboBox:focus, QAbstractItemView:focus, QPlainTextEdit:focus {{
             border-color: {FOCUS};
         }}
-        QPushButton[primary="true"] {{ background: {BLUE}; color: white; font-weight: bold; min-height: 30px; }}
+        QPushButton[primary="true"] {{
+            background: {BLUE}; color: white; font-weight: bold; font-size: 15px; min-height: 30px;
+        }}
         QPushButton[primary="true"]:hover {{ background: #2377FB; }}
         QPushButton[primary="true"]:pressed {{ background: #0756D1; }}
         QPushButton[primary="true"]:disabled, QPushButton:disabled,
@@ -86,6 +95,16 @@ def apply_theme(app):
         QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; border: 0; }}
         QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
     ''')
+
+
+class ComboBox(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
+        area = QRect(self.width() - COMBO_ARROW_WIDTH, 0, COMBO_ARROW_WIDTH, self.height())
+        painter = QPainter(self)
+        icon('down').paint(painter, area.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignCenter, mode)
+        painter.end()
 
 
 def status_tone(label, tone):
@@ -119,6 +138,8 @@ class _LineIcon(QIconEngine):
         if self.name == 'search':
             painter.drawEllipse(QRectF(2, 2, 8.5, 8.5))
             _stroke(painter, (9.5, 9.5), (14, 14))
+        elif self.name == 'down':
+            _stroke(painter, (3, 6), (8, 11), (13, 6))
         elif self.name == 'folder':
             _stroke(painter, (2, 13), (2, 3.5), (6.2, 3.5), (8, 5.5), (14, 5.5), (14, 13), (2, 13))
         elif self.name == 'trash':

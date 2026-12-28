@@ -40,7 +40,7 @@ class SetupCliTests(unittest.TestCase):
             (project / name).mkdir()
             (project / name / 'CMakeLists.txt').touch()
         with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project), \
-                patch.object(build, 'configure', return_value=(None, None, [])), \
+                patch.object(build, 'configure', return_value=(None, None, [], (self.root / 'qt',))), \
                 patch.object(build, 'snapshot', side_effect=InterruptedError):
             for args, parent in [((), wrapper / 'build'),
                                  (('--work-dir', 'local'), self.cache / 'build'),
@@ -60,7 +60,7 @@ class SetupCliTests(unittest.TestCase):
         work = self.cache / 'build'
         wrapper.mkdir()
         with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project), \
-                patch.object(build, 'configure', return_value=(self.root / 'qt', None, [])) as kit, \
+                patch.object(build, 'configure', return_value=(self.root / 'qt', None, [], (self.root / 'qt',))) as kit, \
                 patch.object(build, 'snapshot', side_effect=InterruptedError):
             def start(*args):
                 with self.assertRaises(InterruptedError):
@@ -77,7 +77,7 @@ class SetupCliTests(unittest.TestCase):
             self.assertEqual(list(work.iterdir()), [tree])
             self.assertTrue(obj.exists())
             start('--build-type', 'Release')
-            kit.return_value = (self.root / 'other-qt', None, [])
+            kit.return_value = (self.root / 'other-qt', None, [], (self.root / 'other-qt',))
             start()
             self.assertEqual(len(list(work.iterdir())), 3)
             start('--clean')
@@ -182,7 +182,7 @@ class SetupCliTests(unittest.TestCase):
             for path in (project, project.parent, Path.home(), Path(project.anchor), wrapper,
                          wrapper / 'dist', project / '.git', source, source / 'nested',
                          self.cache, self.cache / 'venv', regular_file, link / 'build',
-                         link / '..' / 'portable' / 'build'):
+                         link / '..' / 'portable' / 'build', self.root / 'missing' / '..' / 'linked' / 'build'):
                 with self.subTest(path=path), self.assertRaises((ValueError, RuntimeError)):
                     self.cli('clean', 'build', '--work-dir', str(path))
             self.assertTrue(tree.is_dir())
@@ -234,6 +234,36 @@ class SetupCliTests(unittest.TestCase):
             self.assertTrue(keep.exists())
             self.assertIn('Nothing to clean.', self.cli('clean', 'deploy'))
 
+    def test_clean_build_preserves_a_source_module_linked_into_a_managed_tree(self):
+        project = self.root / 'project'
+        wrapper = project / 'portable'
+        tree = self.legacy_tree(wrapper, wrapper / 'build')
+        source = tree / 'src' / 'chart'
+        source.mkdir(parents=True)
+        (source / 'CMakeLists.txt').touch()
+        self.link_directory(project / 'veryslot2_chart', source)
+        with patch.multiple(build, HERE=wrapper, ROOT=project), self.assertRaisesRegex(RuntimeError, 'protected'):
+            self.cli('clean', 'build')
+        self.assertTrue((source / 'CMakeLists.txt').is_file())
+
+    def test_prebuild_cleanup_preserves_the_active_auto_detected_qt_kit(self):
+        project = self.root / 'project'
+        wrapper = project / 'portable'
+        tree = self.legacy_tree(wrapper, wrapper / 'build')
+        for name in build.BASE:
+            (project / name).mkdir()
+            (project / name / 'CMakeLists.txt').touch()
+        kit = tree / 'active Qt'
+        kit.mkdir()
+        (kit / 'lib').mkdir()
+        (kit / 'lib' / 'library').touch()
+        with patch.multiple(build, HERE=wrapper, ROOT=project), \
+                patch.object(build, 'configure', return_value=(kit / 'cmake', kit / 'lib', [], (kit / 'lib',))), \
+                patch.object(build, 'snapshot', side_effect=InterruptedError), \
+                self.assertRaisesRegex(RuntimeError, 'protected'):
+            self.cli('--clean')
+        self.assertTrue((kit / 'lib' / 'library').is_file())
+
     def test_standalone_cleanup_cannot_interrupt_a_build_at_publish(self):
         project = self.root / 'project'
         wrapper = project / 'portable'
@@ -254,7 +284,7 @@ class SetupCliTests(unittest.TestCase):
             driver = """
 import sys
 import build
-build.configure = lambda _: (build.HERE, build.HERE, [])
+build.configure = lambda _: (build.ROOT / 'qt', build.ROOT / 'qt', [], (build.ROOT / 'qt',))
 build.snapshot = lambda *args: args[1].mkdir(exist_ok=True) or []
 build.subprocess.run = build.collect = build.verify = lambda *a, **k: None
 def publish(*args):
@@ -315,7 +345,7 @@ build.main()
             (project / name).mkdir()
             (project / name / 'CMakeLists.txt').touch()
         with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project), \
-                patch.object(build, 'configure', return_value=(None, None, [])), \
+                patch.object(build, 'configure', return_value=(None, None, [], (self.root / 'qt',))), \
                 patch.object(build, 'snapshot', side_effect=InterruptedError):
             for target in [(), ('build',), ('deploy',), ('all',)]:
                 with self.subTest(target=target):
@@ -330,6 +360,33 @@ build.main()
                     self.cli('clean', 'all', '--work-dir', str(work))
                     self.assertEqual(list(work.iterdir()), [])
 
+    def test_default_deploy_ignores_unverified_qt_prefix_from_discovery(self):
+        project = self.root / 'project'
+        wrapper = project / 'portable'
+        wrapper.mkdir(parents=True)
+        for name in build.BASE:
+            (project / name).mkdir()
+            (project / name / 'CMakeLists.txt').touch()
+        kit = self.root / 'actual Qt'
+        work = self.root / 'work'
+        output = wrapper / 'dist' / build.SYSTEM / 'VerySlot2'
+        unavailable = {'prefix': str(self.root), 'version': '', 'error': 'qmake failed'}
+        build.toolchain.save_cache({'kits': [unavailable], 'qt': str(kit)})
+        with patch.multiple(build, HERE=wrapper, ROOT=project), \
+                patch.object(build, 'configure', return_value=(kit, None, [], (kit,))), \
+                patch.object(build, 'snapshot', side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.cli('--qt', str(kit), '--work-dir', str(work))
+            output.mkdir()
+            (output / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
+            build.toolchain.save_cache({'kits': [{**unavailable, 'version': '5.15.2'}]})
+            with self.assertRaisesRegex(ValueError, 'protected deploy directory'):
+                self.cli('clean', 'deploy')
+            self.assertTrue(output.exists())
+            build.toolchain.save_cache({'kits': [unavailable]})
+            self.assertIn('Removed:', self.cli('clean', 'deploy'))
+            self.assertFalse(output.exists())
+
     def test_custom_deploy_dir_publishes_and_cleans_without_touching_dist(self):
         project = self.root / 'project'
         wrapper = project / 'portable'
@@ -341,28 +398,41 @@ build.main()
         default.mkdir(parents=True)
         (default / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
         (default / 'keep.txt').write_text('default', encoding='utf-8')
-        work = self.root / 'work'
-        deploy = self.root / 'out' / 'deploy'
+        home = self.root / 'home'
+        work = home / 'temp'
+        work.mkdir(parents=True)
+        notes = work / 'notes.txt'
+        notes.write_text('keep', encoding='utf-8')
+        cases = [
+            (work, home / 'out' / 'deploy', 'deploy'),
+            (work, work / 'deploy', 'all'),
+            (wrapper / 'build', wrapper / 'build' / 'deploy', 'deploy'),
+        ]
 
         def collect(source, target, names, plugins, qt_lib):
             target.mkdir()
             (target / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
             (target / 'VerySlot2').write_text('new', encoding='utf-8')
 
-        with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project), \
-                patch.object(build, 'configure', return_value=(self.root / 'qt', None, [])), \
+        with patch.multiple(build, HERE=wrapper, ROOT=project), patch.object(Path, 'home', return_value=home), \
+                patch.object(build, 'configure', return_value=(self.root / 'qt', None, [], (self.root / 'qt',))), \
                 patch.object(build.subprocess, 'run'), patch.object(build, 'verify'), \
                 patch.object(build, 'collect', side_effect=collect):
-            output = self.cli('--work-dir', str(work), '--deploy-dir', str(deploy))
-        self.assertIn(f'Ready: {deploy}', output)
-        self.assertEqual((deploy / 'VerySlot2').read_text(encoding='utf-8'), 'new')
-        self.assertEqual((deploy / 'qt.conf').read_text(encoding='utf-8'), build.QT_CONFIG)
-        self.assertEqual(list(deploy.parent.glob('.staging-*')), [])
-        self.assertEqual((default / 'keep.txt').read_text(encoding='utf-8'), 'default')
-        with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project):
-            self.cli('clean', 'deploy', '--deploy-dir', str(deploy))
-        self.assertFalse(deploy.exists())
-        self.assertTrue((default / 'keep.txt').is_file())
+            for base, deploy, clean_target in cases:
+                with self.subTest(deploy=deploy):
+                    args = ('--work-dir', str(base), '--deploy-dir', str(deploy))
+                    deploy.mkdir(parents=True)
+                    output = self.cli(*args)
+                    self.assertIn(f'Ready: {deploy}', output)
+                    self.assertEqual((deploy / 'VerySlot2').read_text(encoding='utf-8'), 'new')
+                    self.assertEqual((deploy / 'qt.conf').read_text(encoding='utf-8'), build.QT_CONFIG)
+                    self.assertEqual(list(deploy.parent.glob('.staging-*')), [])
+                    tree, = base.glob(f'{build.SYSTEM}-*/')
+                    self.cli('clean', clean_target, *args)
+                    self.assertFalse(deploy.exists())
+                    self.assertEqual(tree.exists(), clean_target == 'deploy')
+                    self.assertEqual(notes.read_text(encoding='utf-8'), 'keep')
+                    self.assertEqual((default / 'keep.txt').read_text(encoding='utf-8'), 'default')
 
     def test_prebuild_clean_deploy_honors_custom_dir_and_keeps_dist(self):
         project = self.root / 'project'
@@ -381,7 +451,7 @@ build.main()
         (deploy / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
         (deploy / 'old.txt').write_text('old', encoding='utf-8')
         with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project), \
-                patch.object(build, 'configure', return_value=(None, None, [])), \
+                patch.object(build, 'configure', return_value=(None, None, [], (self.root / 'qt',))), \
                 patch.object(build, 'snapshot', side_effect=InterruptedError):
             with self.assertRaises(InterruptedError):
                 self.cli('--work-dir', str(work), '--deploy-dir', str(deploy), '--clean', 'deploy')
@@ -396,8 +466,11 @@ build.main()
         for name in [*build.BASE, 'veryslot2_chart']:
             (project / name).mkdir()
             (project / name / 'CMakeLists.txt').touch()
-        work = self.root / 'work'
-        work.mkdir()
+        work = self.root / 'temp' / 'work'
+        tree = self.legacy_tree(wrapper, work)
+        nested_output = tree / 'deploy'
+        nested_output.mkdir()
+        (nested_output / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
         output = self.root / 'out' / 'deploy'
         output.mkdir(parents=True)
         (output / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
@@ -407,15 +480,29 @@ build.main()
         (unmanaged / 'keep.txt').write_text('unmanaged', encoding='utf-8')
         link = self.root / 'linked'
         self.link_directory(link, output.parent)
+        other_system = 'windows' if build.SYSTEM == 'linux' else 'linux'
+        other_system_output = wrapper / 'dist' / other_system / 'VerySlot2'
+        other_system_output.mkdir(parents=True)
+        (other_system_output / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
         refused = [project, project.parent, Path.home(), Path(project.anchor), wrapper,
-                   wrapper / 'build', project / 'veryslot2_chart', self.cache, work,
-                   unmanaged, link / 'deploy']
-        with patch.object(build, 'HERE', wrapper), patch.object(build, 'ROOT', project):
+                   wrapper / 'build', project / 'veryslot2_chart', self.cache, work, work.parent,
+                   nested_output, unmanaged, link / 'deploy', self.root / 'missing' / '..' / 'linked' / 'deploy',
+                   project / 'veryslot2_future', other_system_output]
+        with patch.multiple(build, HERE=wrapper, ROOT=project), \
+                patch.object(build, 'configure', side_effect=InterruptedError):
+            with self.assertRaisesRegex(RuntimeError, 'unmanaged output'):
+                self.cli('--deploy-dir', str(unmanaged))
             for path in refused:
                 with self.subTest(path=path), self.assertRaises((ValueError, RuntimeError)):
                     self.cli('clean', 'all', '--work-dir', str(work), '--deploy-dir', str(path))
+            for path in (nested_output, work / f'{other_system}-RelWithDebInfo-ab12' / 'deploy'):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'protected deploy directory'):
+                    self.cli('--work-dir', str(work), '--deploy-dir', str(path))
+            self.assertTrue((tree / 'obj/CMakeCache.txt').is_file())
+            self.assertTrue((nested_output / 'qt.conf').is_file())
             self.assertEqual((output / 'keep.txt').read_text(encoding='utf-8'), 'managed')
             self.assertEqual((unmanaged / 'keep.txt').read_text(encoding='utf-8'), 'unmanaged')
+            self.assertTrue((other_system_output / 'qt.conf').is_file())
 
     def test_invalid_clean_modes_leave_artifacts_intact(self):
         wrapper = self.root / 'portable'
@@ -462,7 +549,7 @@ build.main()
         tools.mkdir()
         with patch.object(build.qt_kits, 'discover', return_value=kits), \
                 patch.object(build.toolchain, 'prepare', side_effect=lambda qt, paths: (qt, [str(tools)])), \
-                patch.object(build, 'check_environment', return_value=(None, None, [])):
+                patch.object(build, 'check_environment', return_value=(None, None, [], (preferred,))):
             self.cli('init')
             saved = build.toolchain.load_cache()
             self.assertEqual(saved['qt'], str(preferred))

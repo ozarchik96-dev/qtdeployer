@@ -4,13 +4,17 @@
 import codecs
 from collections import deque
 from functools import partial
+from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 
 try:
-    from PySide6.QtCore import QItemSelectionModel, QProcess, QProcessEnvironment, QSignalBlocker, Qt, QTimer, Signal
+    from PySide6.QtCore import (
+        QByteArray, QItemSelectionModel, QProcess, QProcessEnvironment, QSettings, QSignalBlocker,
+        QStandardPaths, Qt, QTimer, Signal,
+    )
     from PySide6.QtGui import QColor, QFont, QFontDatabase, QKeySequence, QShortcut, QTextCharFormat, QTextCursor
     from PySide6.QtWidgets import (
         QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -63,11 +67,11 @@ def _icon_button(name, accessible_name):
 
 
 class PluginPicker(QFrame):
-    def __init__(self, names):
+    def __init__(self, names, *, chosen=(), descending=False):
         super().__init__()
         self._names = tuple(sorted(names, key=lambda name: (name.casefold(), name)))
-        self._chosen = set()
-        self._descending = False
+        self._chosen = set(chosen).intersection(self._names)
+        self._descending = descending
         self._busy = False
         layout = _panel(self)
         layout.addWidget(_heading('Plugins'))
@@ -79,7 +83,7 @@ class PluginPicker(QFrame):
         escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         escape.activated.connect(self.search.clear)
-        self.sort = QPushButton('A–Z', accessibleName='Reverse plugin sort order')
+        self.sort = QPushButton('Z–A' if descending else 'A–Z', accessibleName='Reverse plugin sort order')
         controls.addWidget(self.search, 1)
         controls.addWidget(self.sort)
         layout.addLayout(controls)
@@ -119,6 +123,10 @@ class PluginPicker(QFrame):
 
     def chosen(self):
         return tuple(self._chosen)
+
+    @property
+    def descending(self):
+        return self._descending
 
     def set_busy(self, busy):
         self._busy = busy
@@ -260,6 +268,13 @@ class BuildLog(QPlainTextEdit):
         anchor = None if follow else QTextCursor(self.firstVisibleBlock())
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
+        selection = self.textCursor()
+        end = None
+        if selection.hasSelection() and selection.selectionEnd() == cursor.position():
+            # Qt extends selections at an insertion point. Track the old end separately;
+            # it moves back with evicted log blocks, but not forward with appended text.
+            end = QTextCursor(cursor)
+            end.setKeepPositionOnInsert(True)
         cursor.beginEditBlock()
         for line in lines:
             color = override
@@ -269,6 +284,16 @@ class BuildLog(QPlainTextEdit):
             cursor.insertText(line, color)
             cursor.insertBlock()
         cursor.endEditBlock()
+        if end is not None:
+            selection = self.textCursor()
+            reverse = selection.position() < selection.anchor()
+            start = selection.selectionStart()
+            selection.setPosition(end.position() if reverse else start)
+            selection.setPosition(start if reverse else end.position(), QTextCursor.MoveMode.KeepAnchor)
+            horizontal = self.horizontalScrollBar()
+            offset = horizontal.value()
+            self.setTextCursor(selection)
+            horizontal.setValue(offset)
         bar.setValue(bar.maximum() if follow else anchor.blockNumber())
 
 
@@ -281,6 +306,10 @@ class Builder(QMainWindow):
         self.setMinimumSize(840, 620)
         self.resize(1240, 850)
         self._operation = None
+        config = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericConfigLocation))
+        config = config / 'veryslot2' / f'builder-{build.SYSTEM}.ini'
+        self._preferences = QSettings(str(config), QSettings.Format.IniFormat, self)
+        self._preferences.beginGroup(build.ROOT.as_posix())
 
         body = QWidget()
         self.setCentralWidget(body)
@@ -293,7 +322,9 @@ class Builder(QMainWindow):
         top_layout = QHBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(theme.GAP)
-        self.plugins = PluginPicker(build.available_plugins(build.ROOT))
+        self.plugins = PluginPicker(build.available_plugins(build.ROOT),
+                                    chosen=self._preferences.value('included', [], type=list),
+                                    descending=self._preferences.value('descending', False, type=bool))
         self.settings = QFrame()
         self._create_settings()
         top_layout.addWidget(self.plugins, 57)
@@ -309,6 +340,7 @@ class Builder(QMainWindow):
         log_layout.addWidget(self.log, 1)
         self.splitter.addWidget(log_panel)
         self.splitter.setSizes([535, 288])
+        self._restore_preferences()
 
         self.process = QProcess(self, processChannelMode=QProcess.ProcessChannelMode.MergedChannels)
         self.process.setStandardInputFile(QProcess.nullDevice())
@@ -330,7 +362,7 @@ class Builder(QMainWindow):
 
     @staticmethod
     def _combo(values, *, editable=False):
-        combo = QComboBox(editable=editable)
+        combo = theme.ComboBox(editable=editable)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         combo.addItems(values)
@@ -351,13 +383,20 @@ class Builder(QMainWindow):
         self.qt_kit = self._combo(['Auto-detect', *cached_qt_prefixes()], editable=True)
         self.work_browse = self._browse_button('Build Directory', self.work)
         self.qt_browse = self._browse_button('Qt Kit', self.qt_kit)
-        self.output = QLineEdit(build.output_dir().relative_to(build.ROOT).as_posix(), readOnly=True)
+        self.output = QLineEdit(placeholderText=build.output_dir().relative_to(build.ROOT).as_posix())
+        self.output_browse = self._browse_button('Output Directory', self.output)
+        self._preference_combos = {
+            'buildType': self.build_type, 'jobs': self.jobs, 'workDir': self.work, 'qtKit': self.qt_kit,
+        }
         fields = (
             ('Build Type', self.build_type, None), ('Jobs', self.jobs, None),
             ('Build Directory', self.work, self.work_browse), ('Qt Kit', self.qt_kit, self.qt_browse),
-            ('Output Directory', self.output, None),
+            ('Output Directory', self.output, self.output_browse),
         )
-        for row, (title, field, browse) in enumerate(fields):
+        for i, (title, field, browse) in enumerate(fields):
+            row = i * 2
+            if i:
+                form.setRowStretch(row - 1, 1)
             label = QLabel(title)
             label.setBuddy(field)
             field.setAccessibleName(title)
@@ -365,7 +404,7 @@ class Builder(QMainWindow):
             form.addWidget(field, row, 1, 1, 1 if browse else 2)
             if browse:
                 form.addWidget(browse, row, 2)
-        layout.addLayout(form)
+        layout.addLayout(form, 5)
         warning = _heading('The output directory will be replaced during deployment.', 'warning')
         warning.setWordWrap(True)
         layout.addWidget(warning)
@@ -384,24 +423,68 @@ class Builder(QMainWindow):
             actions.addWidget(button, row // 2, row % 2, 1, 2 if operation is Operation.BUILD_DEPLOY else 1)
             buttons.append(button)
         (self.clean_build_button, self.clean_deploy_button, self.configure_button,
-         self.check_button, self.build_button) = self.action_buttons = tuple(buttons)
+         self.check_button, self.build_button) = buttons
+        self.run_button = QPushButton('Run VerySlot2')
+        self.run_button.clicked.connect(self._run_app)
+        actions.addWidget(self.run_button, 3, 0, 1, 2)
+        self.action_buttons = (*buttons, self.run_button)
         layout.addLayout(actions)
-        layout.addStretch()
+        layout.addStretch(2)
 
-    def _browse_button(self, title, combo):
+    def _restore_preferences(self):
+        preferences = self._preferences
+        for key, combo in self._preference_combos.items():
+            text = preferences.value(key, combo.currentText(), type=str)
+            index = combo.findText(text)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            elif combo.isEditable():
+                combo.setEditText(text)
+        self.output.setText(preferences.value('deployDir', '', type=str))
+        for key, restore in (('geometry', self.restoreGeometry), ('splitter', self.splitter.restoreState)):
+            value = preferences.value(key)
+            if isinstance(value, QByteArray):
+                restore(value)
+
+    def _save_preferences(self):
+        preferences = self._preferences
+        for key, combo in self._preference_combos.items():
+            preferences.setValue(key, combo.currentText())
+        preferences.setValue('deployDir', self.output.text())
+        preferences.setValue('included', sorted(self.plugins.chosen()))
+        preferences.setValue('descending', self.plugins.descending)
+        preferences.setValue('geometry', self.saveGeometry())
+        preferences.setValue('splitter', self.splitter.saveState())
+        preferences.sync()
+        if preferences.status() == QSettings.Status.AccessError:
+            self._message('Builder Settings', f'Could not save settings:\n{preferences.fileName()}',
+                          QMessageBox.Icon.Warning).exec()
+
+    def _browse_button(self, title, field):
         button = _icon_button('folder', f'Browse {title}')
-        button.clicked.connect(partial(self._browse, title, combo))
+        button.clicked.connect(partial(self._browse, title, field))
         return button
 
-    def _browse(self, title, combo):
-        current = combo.currentText().strip()
-        start = (build.resolve_work_dir(current, cwd=build.ROOT) if combo is self.work
-                 else build.ROOT if current in ('Auto-detect', '') else build.ROOT / current)
+    def _browse(self, title, field):
+        current = (field.text() if field is self.output else field.currentText()).strip()
+        if field is self.work:
+            try:
+                start = build.resolve_work_dir(current, cwd=build.ROOT)
+            except (OSError, RuntimeError, ValueError):
+                # Older Python raises RuntimeError for symlink loops.
+                start = build.ROOT
+        elif field is self.output:
+            start = build.ROOT / current if current else build.output_dir()
+        else:
+            start = build.ROOT if current in ('Auto-detect', '') else build.ROOT / current
         directory = QFileDialog.getExistingDirectory(self, title, str(start),
                                                      QFileDialog.Option.DontUseNativeDialog |
                                                      QFileDialog.Option.ShowDirsOnly)
         if directory:
-            combo.setEditText(directory)
+            if field is self.output:
+                field.setText(directory)
+            else:
+                field.setEditText(directory)
 
     def _message(self, title, text, icon=QMessageBox.Icon.Information):
         return QMessageBox(icon, title, text, parent=self, textFormat=Qt.TextFormat.PlainText)
@@ -412,7 +495,8 @@ class Builder(QMainWindow):
         label, _, _ = OPERATIONS[operation]
         if operation in CLEANUP:
             try:
-                path, args = prepare_cleanup(operation, self.work.currentText())
+                path, args = prepare_cleanup(operation, work_dir=self.work.currentText(),
+                                             deploy_dir=self.output.text())
             except (OSError, ValueError, RuntimeError) as error:
                 self._message(label, str(error), QMessageBox.Icon.Warning).exec()
                 return
@@ -426,13 +510,31 @@ class Builder(QMainWindow):
                 return
         else:
             settings = BuildSettings(self.build_type.currentText(), self.jobs.currentText(),
-                                     self.work.currentText(), self.qt_kit.currentText(), self.plugins.chosen())
+                                     self.work.currentText(), self.qt_kit.currentText(),
+                                     self.output.text(), self.plugins.chosen())
             try:
                 args = command_args(operation, settings)
             except ValueError as error:
                 self._message('Build Settings', str(error), QMessageBox.Icon.Warning).exec()
                 return
         self._start(operation, args)
+
+    def _run_app(self):
+        if self.busy:
+            return
+        value = self.output.text().strip()
+        try:
+            output = build.output_dir(build.ROOT / value if value else None)
+            program = output / ('VerySlot2' + build.EXE)
+            if not program.is_file():
+                message = f'Application not found:\n{program}\n\nRun Build & Deploy first.'
+            elif QProcess.startDetached(str(program), [], str(output))[0]:
+                return
+            else:
+                message = f'Could not start the application:\n{program}'
+        except (OSError, ValueError, RuntimeError) as error:
+            message = str(error)
+        self._message(self.run_button.text(), message, QMessageBox.Icon.Warning).exec()
 
     def _set_busy(self, busy):
         self.plugins.set_busy(busy)
@@ -489,6 +591,7 @@ class Builder(QMainWindow):
             event.ignore()
             self._message('VerySlot2 — Builder', 'Wait for the current operation to finish.').exec()
         else:
+            self._save_preferences()
             super().closeEvent(event)
 
 

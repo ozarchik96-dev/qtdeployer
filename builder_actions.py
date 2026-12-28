@@ -22,7 +22,15 @@ class BuildSettings:
     jobs: str
     work_dir: str
     qt_kit: str
+    deploy_dir: str
     plugins: tuple[str, ...]
+
+
+def _append_path(args, option, path):
+    if path.startswith('-'):
+        args.append(f'{option}={path}')
+    else:
+        args.extend((option, path))
 
 
 def command_args(operation: Operation, settings: BuildSettings) -> list[str]:
@@ -33,14 +41,14 @@ def command_args(operation: Operation, settings: BuildSettings) -> list[str]:
     }[operation]
     kit = settings.qt_kit.strip()
     if kit and kit != 'Auto-detect':
-        args.extend(('--qt', kit))
+        _append_path(args, '--qt', kit)
     if operation is Operation.CONFIGURE:
         return args
 
     args.extend(('--build-type', settings.build_type))
     work = settings.work_dir.strip()
     if work:
-        args.extend(('--work-dir', work))
+        _append_path(args, '--work-dir', work)
     jobs = settings.jobs.strip()
     if jobs and jobs != 'Auto':
         try:
@@ -50,17 +58,22 @@ def command_args(operation: Operation, settings: BuildSettings) -> list[str]:
         if count < 1:
             raise ValueError('Enter a positive job count or Auto.')
         args.extend(('--jobs', str(count)))
+    deploy = settings.deploy_dir.strip()
+    if operation is Operation.BUILD_DEPLOY and deploy:
+        _append_path(args, '--deploy-dir', deploy)
     if settings.plugins:
         args.extend(('--plugins', *sorted(settings.plugins)))
     return args
 
 
-def prepare_cleanup(operation: Operation, work_dir: str) -> tuple[Path, list[str]]:
+def prepare_cleanup(operation: Operation, *, work_dir: str, deploy_dir: str) -> tuple[Path, list[str]]:
     if operation is Operation.CLEAN_BUILD:
         path = build.resolve_work_dir(work_dir.strip(), cwd=build.ROOT, for_cleanup=True)
         return path, ['clean', 'build', '--work-dir', str(path)]
     if operation is Operation.CLEAN_DEPLOY:
-        return build.validate_cleanup_output(), ['clean', 'deploy']
+        deploy = deploy_dir.strip()
+        path = build.validate_cleanup_output(build.ROOT / deploy if deploy else None)
+        return path, ['clean', 'deploy', '--deploy-dir', str(path)]
     raise ValueError('Choose a cleanup operation.')
 
 

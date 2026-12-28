@@ -8,11 +8,11 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QFileSystemWatcher, QPoint, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QTextCursor
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QLineEdit, QMessageBox
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build
@@ -44,7 +44,15 @@ def click_row(widget, name, modifiers=Qt.KeyboardModifier.NoModifier, *, double=
 class BuilderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.qt = QApplication.instance() or QApplication([])
+        cls.qt = QApplication.instance()
+        if cls.qt is None and os.environ.get('QT_QPA_PLATFORM') == 'offscreen':
+            # Qt fits restored geometry to the virtual screen, including at 150% scaling.
+            with tempfile.TemporaryDirectory() as temp:
+                config = Path(temp) / 'screen.json'
+                config.write_text('{"screens": [{"width": 1920, "height": 1440}]}', encoding='utf-8')
+                cls.qt = QApplication(['test_gui', '-platform', f'offscreen:configfile={config}'])
+        if cls.qt is None:
+            cls.qt = QApplication([])
         gui.theme.apply_theme(cls.qt)
 
     def setUp(self):
@@ -62,6 +70,8 @@ class BuilderTests(unittest.TestCase):
         cache = str(self.project / 'cache')
         self.stack.enter_context(patch.dict(os.environ, XDG_CACHE_HOME=cache, LOCALAPPDATA=cache,
                                             CONAN_HOME=str(self.project / 'conan')))
+        self.stack.enter_context(patch.object(QStandardPaths, 'writableLocation',
+                                              return_value=str(self.project / 'config')))
         self.stack.enter_context(patch.multiple(build, ROOT=self.project, HERE=self.wrapper))
 
     def show(self):
@@ -76,7 +86,8 @@ class BuilderTests(unittest.TestCase):
             done = QSignalSpy(window.operation_finished)
             window.process.kill()
             self.wait(done)
-        window.close()
+        if window.isVisible():
+            window.close()
         self.qt.processEvents()
 
     def wait(self, spy):
@@ -91,7 +102,7 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(done.count(), 1)
         return window.log.toPlainText()
 
-    def dialog(self, button, *, key=ESCAPE, choice=None):
+    def dialog(self, button, *, key=ESCAPE, choice=None, directory=None):
         seen = []
 
         def respond():
@@ -105,7 +116,13 @@ class BuilderTests(unittest.TestCase):
                     QTest.keyClick(dialog, key)
             elif isinstance(dialog, QFileDialog):
                 seen.append((dialog.windowTitle(), dialog.testOption(QFileDialog.Option.DontUseNativeDialog)))
-                QTest.keyClick(dialog, key)
+                if directory is not None:
+                    dialog.findChild(QLineEdit, 'fileNameEdit').setText(str(directory))
+                    dialog.accept()
+                    if dialog.isVisible():
+                        dialog.reject()
+                else:
+                    QTest.keyClick(dialog, key)
 
         QTimer.singleShot(0, respond)
         QTest.mouseClick(button, LEFT)
@@ -139,15 +156,27 @@ class BuilderTests(unittest.TestCase):
         self.assertLess(window.splitter.sizes()[1], bottom)
         window.resize(840, 620)
         window.work.setEditText(str(self.project / ('long path ' * 35)))
+        window.output.setText(str(self.project / ('long deploy path ' * 35)))
         self.qt.processEvents()
         self.assertEqual((window.width(), window.height()), (840, 620))
         for button in window.action_buttons:
             self.assertTrue(button.isVisibleTo(window))
             self.assertTrue(window.rect().contains(button.mapTo(window, button.rect().bottomRight())))
-        self.assertEqual(window.plugins.available.width(), window.plugins.included.width())
-        self.assertTrue(window.output.isReadOnly())
+        self.assertLessEqual(abs(window.plugins.available.width() - window.plugins.included.width()), 1)
         self.assertTrue(window.log.isReadOnly())
         self.assertTrue(window.log.font().fixedPitch())
+
+    def test_plugin_rows_allow_larger_application_fonts(self):
+        original_font = self.qt.font()
+        self.stack.callback(self.qt.setFont, original_font)
+        large_font = QFont(original_font)
+        large_font.setPointSize(21)
+        self.qt.setFont(large_font)
+        window = self.show()
+        widget = window.plugins.available
+        self.assertEqual(widget.font().pointSize(), large_font.pointSize())
+        self.assertGreaterEqual(widget.visualItemRect(widget.item(0)).height(),
+                                QFontMetrics(widget.font()).height())
 
     def test_plugin_selection_sorting_and_filter_scoped_transfers(self):
         self.record_args()
@@ -160,6 +189,9 @@ class BuilderTests(unittest.TestCase):
                             for button in picker.transfers))
         self.assertNotIn('--plugins', self.args_for(window, window.build_button))
 
+        click_row(left, 'ctrlconst')
+        click_row(left, 'table', SHIFT)
+        self.assertEqual(selected(left), ['ctrlconst', 'logger', 'table'])
         click_row(left, 'chart')
         click_row(left, 'logger', CTRL)
         self.assertEqual(selected(left), ['chart', 'logger'])
@@ -187,6 +219,7 @@ class BuilderTests(unittest.TestCase):
         picker.search.setText('absent')
         self.assertEqual(rows(left) + rows(right), [])
         self.assertTrue(all(not button.isEnabled() for button in picker.transfers))
+        picker.search.setFocus()
         QTest.keyClick(picker.search, ESCAPE)
         self.assertEqual(rows(right), ['chart', 'table'])
         QTest.mouseClick(picker.sort, LEFT)
@@ -197,6 +230,7 @@ class BuilderTests(unittest.TestCase):
             args = self.args_for(window, button)
             self.assertEqual(args[args.index('--plugins') + 1:], ['chart', 'table'])
         QTest.mouseClick(remove_all, LEFT)
+        picker.search.setFocus()
         QTest.keyClick(picker.search, ESCAPE)
         self.assertEqual(rows(right), ['table'])
         QTest.mouseClick(picker.sort, LEFT)
@@ -215,13 +249,18 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(window.build_type.currentText(), 'RelWithDebInfo')
         self.assertEqual(window.jobs.currentText(), 'Auto')
         self.assertEqual(window.work.currentText(), 'portable/build')
-        self.assertEqual(window.output.text(), f'portable/dist/{build.SYSTEM}/VerySlot2')
+        self.assertEqual(window.output.placeholderText(), f'portable/dist/{build.SYSTEM}/VerySlot2')
         self.assertEqual([window.qt_kit.itemText(i) for i in range(window.qt_kit.count())],
                          ['Auto-detect', str(saved), str(other)])
         self.assertEqual(self.args_for(window, window.build_button),
                          ['--build-type', 'RelWithDebInfo', '--work-dir', 'portable/build'])
         window.build_type.setCurrentText('Release')
         window.work.setCurrentText('local')
+        window.jobs.setEditText('3')
+        QTest.mouseClick(window.jobs, LEFT, pos=QPoint(window.jobs.width() - 11, window.jobs.height() // 2))
+        self.assertTrue(window.jobs.view().isVisible())
+        QTest.keyClick(window.jobs.view(), Qt.Key.Key_Return)
+        self.assertEqual(window.jobs.currentText(), 'Auto')
         window.jobs.setEditText('3')
         kit = str(self.project / 'Qt path with spaces')
         window.qt_kit.setEditText(kit)
@@ -235,6 +274,10 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(window.work.currentText(), '  path with spaces  ')
         self.assertEqual(self.args_for(window, window.build_button),
                          ['--qt', kit, '--build-type', 'Release', '--work-dir', 'path with spaces', '--jobs', '3'])
+        window.qt_kit.setEditText('-kit')
+        window.work.setEditText('-build')
+        self.assertEqual(self.args_for(window, window.build_button),
+                         ['--qt=-kit', '--build-type', 'Release', '--work-dir=-build', '--jobs', '3'])
         for invalid in ('0', '-1', '1.5', 'many'):
             with self.subTest(invalid=invalid):
                 window.jobs.setEditText(invalid)
@@ -244,6 +287,157 @@ class BuilderTests(unittest.TestCase):
                 self.assertIn('positive job count', message)
                 self.assertFalse(window.busy)
                 self.assertEqual(done.count(), 0)
+
+    def test_reopening_restores_builder_fields_plugins_and_layout(self):
+        self.record_args()
+        window = self.show()
+        window.build_type.setCurrentText('Release')
+        window.jobs.setEditText('7')
+        window.work.setEditText('  путь к сборке  ')
+        kit = str(self.project / 'Custom Qt')
+        window.qt_kit.setEditText(kit)
+        window.output.setText('custom deploy')
+        for plugin in ('table', 'chart'):
+            window.plugins.search.setText(plugin)
+            QTest.mouseClick(window.plugins.transfers[2], LEFT)
+        QTest.mouseClick(window.plugins.sort, LEFT)
+        window.resize(1100, 780)
+        self.qt.processEvents()
+        window.splitter.setSizes([480, 250])
+        sizes = window.splitter.sizes()
+        self.assertTrue(window.close())
+
+        restored = self.show()
+        self.assertEqual(restored.build_type.currentText(), 'Release')
+        self.assertEqual(restored.jobs.currentText(), '7')
+        self.assertEqual(restored.work.currentText(), '  путь к сборке  ')
+        self.assertEqual(restored.qt_kit.currentText(), kit)
+        self.assertEqual(restored.output.text(), 'custom deploy')
+        self.assertEqual(restored.plugins.search.text(), '')
+        self.assertEqual(rows(restored.plugins.included), ['table', 'chart'])
+        self.assertEqual((restored.width(), restored.height()), (1100, 780))
+        for got, saved_size in zip(restored.splitter.sizes(), sizes):
+            self.assertAlmostEqual(got, saved_size, delta=2)
+        self.assertEqual(self.args_for(restored, restored.build_button),
+                         ['--qt', kit, '--build-type', 'Release', '--work-dir', 'путь к сборке',
+                          '--jobs', '7', '--deploy-dir', 'custom deploy', '--plugins', 'chart', 'table'])
+
+        restored.jobs.setEditText('')
+        restored.work.setCurrentText('local')
+        restored.output.clear()
+        self.assertTrue(restored.close())
+        cleared = self.show()
+        self.assertEqual(cleared.output.text(), '')
+        self.assertEqual(cleared.jobs.currentText(), '')
+        self.assertEqual(cleared.work.currentText(), 'local')
+
+    def test_restoring_included_plugins_ignores_removed_plugins(self):
+        self.record_args()
+        window = self.show()
+        for plugin in ('table', 'chart'):
+            window.plugins.search.setText(plugin)
+            QTest.mouseClick(window.plugins.transfers[2], LEFT)
+        self.assertTrue(window.close())
+        (self.project / 'veryslot2_chart' / 'CMakeLists.txt').unlink()
+
+        restored = self.show()
+        self.assertEqual(rows(restored.plugins.included), ['table'])
+        self.assertEqual(self.args_for(restored, restored.check_button),
+                         ['--check', '--build-type', 'RelWithDebInfo', '--work-dir', 'portable/build',
+                          '--plugins', 'table'])
+        self.assertTrue(restored.close())
+        self.assertEqual(rows(self.show().plugins.included), ['table'])
+
+    def test_preferences_do_not_cross_checkouts(self):
+        window = self.show()
+        window.output.setText('first deploy')
+        self.assertTrue(window.close())
+
+        other = self.project / 'other checkout'
+        with patch.multiple(build, ROOT=other, HERE=other / 'portable'):
+            window = self.show()
+            self.assertEqual(window.output.text(), '')
+            window.output.setText('other deploy')
+            self.assertTrue(window.close())
+
+        self.assertEqual(self.show().output.text(), 'first deploy')
+
+    def test_deploy_directory_picker_and_typed_paths_reach_build_only(self):
+        self.record_args()
+        window = self.show()
+        deploy = self.project / 'chosen deploy folder'
+        deploy.mkdir()
+        window.output.setText('  -relative deployment  ')
+        self.assertIn('--deploy-dir=-relative deployment', self.args_for(window, window.build_button))
+        self.assertNotIn('--deploy-dir', self.args_for(window, window.check_button))
+        self.assertEqual(self.args_for(window, window.configure_button), ['init'])
+        self.assertEqual(self.dialog(window.output_browse), ('Output Directory', True))
+        self.assertEqual(window.output.text(), '  -relative deployment  ')
+        self.assertEqual(self.dialog(window.output_browse, directory=deploy), ('Output Directory', True))
+        args = self.args_for(window, window.build_button)
+        self.assertEqual(args[args.index('--deploy-dir') + 1], str(deploy))
+        window.output.clear()
+        self.assertNotIn('--deploy-dir', self.args_for(window, window.build_button))
+
+    def test_clean_deploy_confirms_and_deletes_only_custom_output(self):
+        window = self.show()
+        default = self.wrapper / 'dist' / build.SYSTEM / 'VerySlot2'
+        deploy = self.project / 'custom deploy folder'
+        for path in (default, deploy):
+            path.mkdir(parents=True)
+            (path / 'qt.conf').write_text(build.QT_CONFIG, encoding='utf-8')
+        window.output.setText(deploy.name)
+        _, message, default_button = self.dialog(window.clean_deploy_button)
+        self.assertIn(str(deploy), message)
+        self.assertEqual(default_button, 'Cancel')
+        self.assertTrue(deploy.exists())
+        done = QSignalSpy(window.operation_finished)
+        self.dialog(window.clean_deploy_button, choice='Delete')
+        self.wait(done)
+        self.assertFalse(deploy.exists())
+        self.assertIn(f'Removed: {deploy}', window.log.toPlainText())
+        self.assertTrue(default.exists())
+
+    @unittest.skipIf(build.WINDOWS, 'Launch fixture uses a POSIX executable script')
+    def test_run_launches_app_from_selected_output_directory(self):
+        window = self.show()
+        self.assertIsNotNone(getattr(window, 'run_button', None), 'Missing Run VerySlot2 button')
+        cases = [
+            ('', self.wrapper / 'dist' / build.SYSTEM / 'VerySlot2'),
+            ('custom deploy folder', self.project / 'custom deploy folder'),
+        ]
+        for value, output in cases:
+            with self.subTest(output=output):
+                output.mkdir(parents=True)
+                program = output / 'VerySlot2'
+                program.write_bytes(b'#!/bin/sh\nmkdir launched\n')
+                program.chmod(0o755)
+                watcher = QFileSystemWatcher([str(output)])
+                launched = QSignalSpy(watcher.directoryChanged)
+                window.output.setText(value)
+                QTest.mouseClick(window.run_button, LEFT)
+                self.wait(launched)
+                self.assertTrue((output / 'launched').is_dir())
+                self.assertFalse(window.busy)
+
+    def test_run_reports_missing_or_unlaunchable_app(self):
+        window = self.show()
+        self.assertIsNotNone(getattr(window, 'run_button', None), 'Missing Run VerySlot2 button')
+        output = self.project / 'custom deploy folder'
+        program = output / ('VerySlot2.exe' if build.WINDOWS else 'VerySlot2')
+        window.output.setText(str(output))
+        title, message, _ = self.dialog(window.run_button)
+        self.assertEqual(title, 'Run VerySlot2')
+        self.assertIn(str(program), message)
+        self.assertIn('Build & Deploy', message)
+
+        output.mkdir()
+        program.write_bytes(b'not an executable')
+        title, message, _ = self.dialog(window.run_button)
+        self.assertEqual(title, 'Run VerySlot2')
+        self.assertIn(str(program), message)
+        self.assertNotIn('not found', message)
+        self.assertTrue(window.build_button.isEnabled())
 
     def test_invalid_qt_path_reports_real_cli_error_and_unlocks_window(self):
         window = self.show()
@@ -321,7 +515,8 @@ with socket.create_connection(('127.0.0.1', {server.serverPort()}), timeout=5) a
         peer = server.nextPendingConnection()
         self.assertIsNotNone(peer)
         before = window.log.toPlainText()
-        for button in (window.clean_build_button, window.clean_deploy_button):
+        self.assertFalse(window.output.isEnabled())
+        for button in (window.clean_build_button, window.clean_deploy_button, window.run_button):
             self.assertFalse(button.isEnabled())
             QTest.mouseClick(button, LEFT)
         self.assertEqual(window.log.toPlainText(), before)
@@ -359,6 +554,40 @@ with socket.create_connection(('127.0.0.1', {server.serverPort()}), timeout=5) a
         self.assertEqual(window.status.text(), 'Could not start builder')
         self.assertIn('Could not start builder', window.log.toPlainText())
         self.assertTrue(all(button.isEnabled() for button in window.action_buttons))
+
+    def test_crashed_process_drains_output_and_unlocks_once(self):
+        (self.wrapper / 'build.py').write_text(
+            'import time\nprint("before crash", flush=True)\ntime.sleep(30)\n', encoding='utf-8')
+        window = self.show()
+        done = QSignalSpy(window.operation_finished)
+        updates = QSignalSpy(window.log.textChanged)
+        QTest.mouseClick(window.build_button, LEFT)
+        while 'before crash\n' not in window.log.toPlainText():
+            self.assertTrue(updates.wait(5000))
+        window.process.kill()
+        self.wait(done)
+        self.assertEqual(done.count(), 1)
+        self.assertEqual(window.status.text(), 'Builder crashed')
+        self.assertIn('before crash\nBuilder crashed\n', window.log.toPlainText())
+        self.assertTrue(all(button.isEnabled() for button in window.action_buttons))
+
+    def test_log_preserves_selection_ending_at_the_live_tail_in_either_direction(self):
+        window = self.show()
+        log = window.log
+        log.feed(b'first line\n')
+        log.flush()
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                cursor = QTextCursor(log.document())
+                start, end = 0, log.document().characterCount() - 1
+                cursor.setPosition(end if reverse else start)
+                cursor.setPosition(start if reverse else end, QTextCursor.MoveMode.KeepAnchor)
+                log.setTextCursor(cursor)
+                text = cursor.selectedText()
+                log.feed(b'second line\n')
+                log.flush()
+                self.assertEqual(log.textCursor().selectedText(), text)
+                self.assertEqual(log.textCursor().position() < log.textCursor().anchor(), reverse)
 
     def test_log_keeps_selection_and_view_and_limits_output(self):
         window = self.show()
