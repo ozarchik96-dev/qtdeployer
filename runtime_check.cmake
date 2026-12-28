@@ -1,0 +1,16 @@
+# The desktop project sets APP_VERSION with directory-scoped add_definitions().
+get_target_property(_desktop_source VerySlot2 SOURCE_DIR)
+get_directory_property(_desktop_defs DIRECTORY "${_desktop_source}" COMPILE_DEFINITIONS)
+list(FILTER _desktop_defs INCLUDE REGEX "^APP_VERSION=")
+if(NOT _desktop_defs)
+    message(FATAL_ERROR "Cannot determine APP_VERSION for runtime_check from VerySlot2")
+endif()
+
+add_executable(runtime_check "${CMAKE_CURRENT_LIST_DIR}/runtime_check.cpp")
+target_compile_definitions(runtime_check PRIVATE ${_desktop_defs})
+target_link_libraries(runtime_check PRIVATE veryslot2::verycore Qt5::Widgets)
+if("ctrlconst" IN_LIST VERYSLOT2_PLUGINS)
+    find_package(Qt5 REQUIRED COMPONENTS SerialBus)
+    target_link_libraries(runtime_check PRIVATE Qt5::SerialBus)
+endif()
+install(TARGETS runtime_check RUNTIME DESTINATION .)

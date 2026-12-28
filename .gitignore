@@ -1,0 +1,31 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+.pytest_cache/
+venv/
+.venv/
+
+# === Рабочие каталоги сборщика ===
+build/
+dist/
+.staging-*/
+
+# === Lock-файлы сборщика (.veryslot2-<ОС>.lock) ===
+.veryslot2-*.lock
+
+# === CMake (ручная настройка в корне) ===
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+build-*/
+
+# === Qt Creator ===
+*.user
+.qtcreator/
+.cmake
+*.qm.tmp
+
+# === Системные файлы ===
+Thumbs.db
+desktop.ini
+.DS_Store
